@@ -42,5 +42,7 @@ syn = "3.0.10"
 typify = "0.8.0"
 
 [dev-dependencies]
+base64 = "0.22.1"
 regex = "1.13.2"
+sha1 = "0.10.7"
 tracing-subscriber = "0.3.23"
