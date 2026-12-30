@@ -95,6 +95,10 @@ where
 {
     let (tx, rx) = oneshot::channel::<Bytes>();
     pending_requests.insert(id, tx);
+    let registered = Registered {
+        pending: Some(pending_requests),
+        id,
+    };
 
     let exchange = async {
         if let Err(e) = write_now_or_queue(writer, queue, Frame::text(text)).await {
@@ -104,14 +108,13 @@ where
         Ok(rx.await?)
     };
     match tokio::time::timeout(timeout, exchange).await {
-        Ok(Ok(response)) => Ok(response),
-        Ok(Err(e)) => {
-            pending_requests.remove(&id);
-            Err(e)
+        Ok(Ok(response)) => {
+            // the answer took it out already
+            registered.answered();
+            Ok(response)
         }
+        Ok(Err(e)) => Err(e),
         Err(_) => {
-            // Nothing will complete this oneshot; drop the slot rather than leak it.
-            pending_requests.remove(&id);
             error!(
                 "RPC {method} (id {id}) timed out after {}s",
                 timeout.as_secs()
@@ -120,6 +123,49 @@ where
                 method: method.to_string(),
                 timeout_secs: timeout.as_secs(),
             })
+        }
+    }
+}
+
+/// Request `id`'s place in the pending map, taken out however the call ends: answered (then it is
+/// gone already), failed, at the deadline, or dropped by its caller (a `select!`, a shorter
+/// timeout of its own, an aborted task).
+struct Registered<'a> {
+    pending: Option<&'a DashMap<u64, ResponseSender>>,
+    id: u64,
+}
+
+impl Registered<'_> {
+    fn answered(mut self) {
+        self.pending = None;
+    }
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending {
+            pending.remove(&self.id);
+        }
+    }
+}
+
+/// Asks the connection task for a write when it is dropped armed: an empty pong, which the peer
+/// takes without an answer (RFC 6455, 5.5.3). A caller dropped part-way through its write can
+/// leave its frame in the write half, where it would wait for the next write, up to the next
+/// ping; the connection task's write takes it out now. After a failed write the socket is out,
+/// and that write ends the connection now rather than at the next ping.
+struct Nudge<'a>(Option<&'a mpsc::UnboundedSender<InternalCommand>>);
+
+impl Nudge<'_> {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Nudge<'_> {
+    fn drop(&mut self) {
+        if let Some(queue) = self.0 {
+            let _ = queue.send(InternalCommand::Send(Frame::pong(Vec::new())));
         }
     }
 }
@@ -144,10 +190,14 @@ where
             .send(InternalCommand::Send(frame))
             .map_err(|e| ClientError::Transport(Box::new(e)));
     };
+    // dropped armed, it has the connection task write now: what a dropped caller left in the
+    // write half goes out, and after a failed write the connection ends at once
+    let nudge = Nudge(Some(queue));
     if let Err(e) = sink.send(frame).await {
         *live = None;
         return Err(ClientError::Transport(Box::new(e)));
     }
+    nudge.disarm();
     Ok(())
 }
 
@@ -178,17 +228,24 @@ where
     Ok(())
 }
 
-/// Writes `frame` on the connection's socket; Err when it is gone or the write fails.
+/// Writes `frame` on the connection's socket; Err when it is gone, the write fails, or it does not
+/// complete within `READ_TIMEOUT`: a socket that takes nothing more ends the connection, and
+/// the lock is let go, rather than holding the connection task and every caller.
 async fn write_on(writer: &Writer, frame: Frame) -> Result<(), Error> {
-    let mut live = writer.lock().await;
-    let Some(sink) = live.as_mut() else {
-        return Err("the socket was taken out after a failed write".into());
+    let write = async {
+        let mut live = writer.lock().await;
+        let Some(sink) = live.as_mut() else {
+            return Err("the socket was taken out after a failed write".into());
+        };
+        if let Err(e) = sink.send(frame).await {
+            *live = None;
+            return Err(Box::new(e) as Error);
+        }
+        Ok::<(), Error>(())
     };
-    if let Err(e) = sink.send(frame).await {
-        *live = None;
-        return Err(Box::new(e));
-    }
-    Ok(())
+    tokio::time::timeout(READ_TIMEOUT, write)
+        .await
+        .unwrap_or_else(|_| Err("a write on the socket did not complete in time".into()))
 }
 
 /// Closes the connection's socket, if it is still there.
@@ -776,8 +833,21 @@ async fn connection_supervisor(
         match open_socket(&url).await {
             Ok(ws_stream) => {
                 let (sink, stream) = ws_stream.split();
-                // the socket goes to the callers before anyone is told it is up
-                let result = match hand_over_socket(&writer, sink, &mut cmd_rx).await {
+                // the socket goes to the callers before anyone is told it is up. Nothing reads it
+                // meanwhile, so writing the queue may take as long as a read may wait.
+                let handed = if *shutdown_rx.borrow() {
+                    Err("the client was shut down while the socket was opening".into())
+                } else {
+                    tokio::time::timeout(READ_TIMEOUT, hand_over_socket(&writer, sink, &mut cmd_rx))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(
+                                "the queued requests were not written on the new socket in time"
+                                    .into(),
+                            )
+                        })
+                };
+                let result = match handed {
                     Ok(()) => {
                         announce.connected();
                         attempts = 1;
@@ -794,7 +864,11 @@ async fn connection_supervisor(
                         )
                         .await
                     }
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        // not held open through the wait before the next attempt
+                        drop(stream);
+                        Err(e)
+                    }
                 };
                 debug!("Connection to {url} ended with result: {result:?}");
                 // no caller writes on a socket that is gone: from here they queue
@@ -879,8 +953,8 @@ async fn run_single_connection(
 
             maybe_cmd = cmd_rx.recv() => {
                 match maybe_cmd {
-                    // a caller queues only while the socket is out, here after a failed write:
-                    // this write fails too and the connection ends
+                    // a caller queues while the socket is out, here after a failed write (this
+                    // write fails too and the connection ends), or nudges for a write it left
                     Some(InternalCommand::Send(msg)) => {
                         write_on(writer, msg).await?;
                     }
@@ -913,9 +987,9 @@ async fn run_single_connection(
                             private_subscriptions,
                         );
                     }
-                    OpCode::Ping => {
-                        write_on(writer, Frame::pong(Vec::default())).await?;
-                    }
+                    // yawc answers a ping itself: its read half queues the pong and writes it. A
+                    // second one from here would also wait behind the callers' writes.
+                    OpCode::Ping => {}
                     OpCode::Pong => {}
                     OpCode::Close => {
                         warn!("WebSocket closed for {url}");
@@ -1218,7 +1292,10 @@ mod write_tests {
             writer.lock().await.is_none(),
             "the connection task sees it gone"
         );
-        assert!(queued.try_recv().is_err());
+        match queued.try_recv() {
+            Ok(InternalCommand::Send(frame)) => assert_eq!(frame.opcode(), OpCode::Pong),
+            _ => panic!("the connection task is not asked to end the connection now"),
+        }
     }
 
     #[tokio::test]
@@ -1290,5 +1367,145 @@ mod write_tests {
             writer.try_lock().is_ok(),
             "the socket is free for the next caller"
         );
+    }
+
+    /// Frames written through every clone of it, in order.
+    #[derive(Clone, Default)]
+    struct Wire(Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+    /// A write half that is not ready at once for each frame: the task writing gives way, as on a
+    /// real socket, and other tasks run in the middle of a hand-over.
+    struct GivesWay {
+        wire: Wire,
+        ready: bool,
+    }
+
+    impl Sink<Frame> for GivesWay {
+        type Error = std::io::Error;
+        fn poll_ready(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            if std::mem::replace(&mut self.ready, false) {
+                return Poll::Ready(Ok(()));
+            }
+            self.ready = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+        fn start_send(self: Pin<&mut Self>, frame: Frame) -> Result<(), Self::Error> {
+            self.wire
+                .0
+                .lock()
+                .unwrap()
+                .push(frame.into_payload().to_vec());
+            Ok(())
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_during_the_hand_over_goes_after_the_whole_queue() {
+        let writer: Arc<Mutex<Option<GivesWay>>> = Arc::new(Mutex::new(None));
+        let (queue, mut queued) = mpsc::unbounded_channel();
+        for text in ["first", "second", "third"] {
+            write_now_or_queue(&*writer, &queue, Frame::text(text))
+                .await
+                .unwrap();
+        }
+        // runs as soon as the hand-over gives way, part-way through the queue
+        let caller = tokio::spawn({
+            let (writer, queue) = (writer.clone(), queue.clone());
+            async move {
+                write_now_or_queue(&*writer, &queue, Frame::text("later"))
+                    .await
+                    .unwrap();
+            }
+        });
+        let wire = Wire::default();
+        let sink = GivesWay {
+            wire: wire.clone(),
+            ready: false,
+        };
+        hand_over_socket(&*writer, sink, &mut queued).await.unwrap();
+        caller.await.unwrap();
+        assert_eq!(
+            *wire.0.lock().unwrap(),
+            [
+                b"first".to_vec(),
+                b"second".to_vec(),
+                b"third".to_vec(),
+                b"later".to_vec()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_dropped_while_another_write_holds_the_socket_leaves_nothing_behind() {
+        let pending = DashMap::new();
+        let writer = Mutex::new(Some(Recorded::default()));
+        let (queue, mut queued) = mpsc::unbounded_channel();
+        let busy = writer.lock().await; // another caller's write is under way
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(20), // the caller's own, shorter deadline
+            round_trip(
+                &pending,
+                &writer,
+                &queue,
+                10,
+                "private/cancel",
+                "{}".into(),
+                Duration::from_secs(1),
+            ),
+        )
+        .await;
+        assert!(dropped.is_err(), "still waiting for the socket");
+        drop(busy);
+        assert!(
+            pending.is_empty(),
+            "the dropped call left its id registered"
+        );
+        assert!(writer.lock().await.as_ref().unwrap().frames.is_empty());
+        assert!(queued.try_recv().is_err());
+    }
+
+    /// A socket that takes a frame into its buffer but never gets it out while the caller waits.
+    struct NeverFlushes;
+
+    impl Sink<Frame> for NeverFlushes {
+        type Error = std::io::Error;
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn start_send(self: Pin<&mut Self>, _: Frame) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_dropped_part_way_asks_the_connection_task_to_finish_it() {
+        let writer = Mutex::new(Some(NeverFlushes));
+        let (queue, mut queued) = mpsc::unbounded_channel();
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(20),
+            write_now_or_queue(&writer, &queue, Frame::text("order")),
+        )
+        .await;
+        assert!(dropped.is_err(), "dropped while its flush waited");
+        match queued.try_recv() {
+            Ok(InternalCommand::Send(frame)) => assert_eq!(frame.opcode(), OpCode::Pong),
+            _ => panic!("nothing asks for the write that takes the frame out"),
+        }
     }
 }
