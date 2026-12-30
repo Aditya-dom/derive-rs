@@ -11,7 +11,8 @@ use alloy::signers::local::PrivateKeySigner;
 use anyhow::anyhow;
 use bytes::Bytes;
 use dashmap::DashMap;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{Sink, SinkExt, StreamExt};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
@@ -70,6 +71,133 @@ pub fn request_text(id: u64, method: &str, params: impl Serialize) -> Result<Str
     })?)
 }
 
+/// The live socket's write half, shared by every caller and the connection task. `None` while
+/// there is no socket: then a request waits in the command channel for the next one.
+type Writer = Arc<Mutex<Option<SplitSink<WsStream, Frame>>>>;
+
+/// Registers request `id` as pending, writes its text and waits for the answer, all within
+/// `timeout`. It is registered before the write: the answer can come as soon as the text is out,
+/// and an answer for an id that is not registered is dropped. A write held up by a socket that
+/// takes nothing more counts against the same deadline. Nothing stays registered when this
+/// returns an error.
+async fn round_trip<S>(
+    pending_requests: &DashMap<u64, ResponseSender>,
+    writer: &Mutex<Option<S>>,
+    queue: &mpsc::UnboundedSender<InternalCommand>,
+    id: u64,
+    method: &str,
+    text: String,
+    timeout: Duration,
+) -> Result<Bytes, ClientError>
+where
+    S: Sink<Frame> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    let (tx, rx) = oneshot::channel::<Bytes>();
+    pending_requests.insert(id, tx);
+
+    let exchange = async {
+        if let Err(e) = write_now_or_queue(writer, queue, Frame::text(text)).await {
+            error!("Failed to send RPC request: {e:?}");
+            return Err(e);
+        }
+        Ok(rx.await?)
+    };
+    match tokio::time::timeout(timeout, exchange).await {
+        Ok(Ok(response)) => Ok(response),
+        Ok(Err(e)) => {
+            pending_requests.remove(&id);
+            Err(e)
+        }
+        Err(_) => {
+            // Nothing will complete this oneshot; drop the slot rather than leak it.
+            pending_requests.remove(&id);
+            error!(
+                "RPC {method} (id {id}) timed out after {}s",
+                timeout.as_secs()
+            );
+            Err(ClientError::TimeoutError {
+                method: method.to_string(),
+                timeout_secs: timeout.as_secs(),
+            })
+        }
+    }
+}
+
+/// Writes `frame` on the caller's own task when a socket is up, instead of handing it to the
+/// connection task to write. Without a socket it is queued, and the queue is written on the next
+/// socket before that socket is handed to the callers ([`hand_over_socket`]). The lock is held
+/// for the whole write, so frames from concurrent callers never interleave, and the queue is only
+/// added to under it. A write that fails takes the socket out: the connection then ends.
+async fn write_now_or_queue<S>(
+    writer: &Mutex<Option<S>>,
+    queue: &mpsc::UnboundedSender<InternalCommand>,
+    frame: Frame,
+) -> Result<(), ClientError>
+where
+    S: Sink<Frame> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    let mut live = writer.lock().await;
+    let Some(sink) = live.as_mut() else {
+        return queue
+            .send(InternalCommand::Send(frame))
+            .map_err(|e| ClientError::Transport(Box::new(e)));
+    };
+    if let Err(e) = sink.send(frame).await {
+        *live = None;
+        return Err(ClientError::Transport(Box::new(e)));
+    }
+    Ok(())
+}
+
+/// Hands a new socket's write half to the callers. What was queued while there was no socket is
+/// written on it first, under the writer's lock: a caller that found no socket queued under the
+/// same lock, so nothing sent after it goes out before it. Err when a write fails, or when the
+/// client was shut down meanwhile.
+async fn hand_over_socket<S>(
+    writer: &Mutex<Option<S>>,
+    mut sink: S,
+    queue: &mut mpsc::UnboundedReceiver<InternalCommand>,
+) -> Result<(), Error>
+where
+    S: Sink<Frame> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    let mut live = writer.lock().await;
+    while let Ok(command) = queue.try_recv() {
+        match command {
+            InternalCommand::Send(frame) => sink.send(frame).await?,
+            InternalCommand::Close => {
+                let _ = sink.close().await;
+                return Err("the client was shut down before the socket was handed over".into());
+            }
+        }
+    }
+    *live = Some(sink);
+    Ok(())
+}
+
+/// Writes `frame` on the connection's socket; Err when it is gone or the write fails.
+async fn write_on(writer: &Writer, frame: Frame) -> Result<(), Error> {
+    let mut live = writer.lock().await;
+    let Some(sink) = live.as_mut() else {
+        return Err("the socket was taken out after a failed write".into());
+    };
+    if let Err(e) = sink.send(frame).await {
+        *live = None;
+        return Err(Box::new(e));
+    }
+    Ok(())
+}
+
+/// Closes the connection's socket, if it is still there.
+async fn close_on(writer: &Writer) {
+    if let Some(mut sink) = writer.lock().await.take() {
+        let _ = sink.close().await;
+    }
+}
+
 #[inline(always)]
 pub fn deserialise_to_type<T>(s: &Bytes) -> Result<T, serde_json::Error>
 where
@@ -87,6 +215,8 @@ where
 
 pub struct WsClient {
     write_tx: mpsc::UnboundedSender<InternalCommand>,
+    /// The live socket's write half: a request is written on the caller's task.
+    writer: Writer,
     pending_requests: Arc<DashMap<u64, ResponseSender>>,
     pub public_subscriptions: Arc<DashMap<String, SubscriptionRoute>>,
     pub private_subscriptions: Arc<DashMap<String, SubscriptionRoute>>,
@@ -219,9 +349,11 @@ impl WsClient {
         let _ = connection_state_tx.send(ExternalEvent::Disconnected);
 
         let connection_epoch = Arc::new(AtomicU64::new(0));
+        let writer: Writer = Arc::new(Mutex::new(None));
 
         let supervisor_handle = tokio::spawn(connection_supervisor(
             url,
+            writer.clone(),
             cmd_rx,
             shutdown_rx,
             pending_requests.clone(),
@@ -235,6 +367,7 @@ impl WsClient {
 
         let client = WsClient {
             write_tx: cmd_tx.clone(),
+            writer,
             pending_requests: pending_requests.clone(),
             public_subscriptions: public_subscriptions.clone(),
             private_subscriptions: private_subscriptions.clone(),
@@ -271,30 +404,16 @@ impl WsClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let text = request_text(id, method, &params)?;
 
-        let (tx, rx) = oneshot::channel::<Bytes>();
-        self.pending_requests.insert(id, tx);
-
-        if let Err(e) = self.write_tx.send(InternalCommand::Send(Frame::text(text))) {
-            error!("Failed to send RPC request: {e:?}");
-            self.pending_requests.remove(&id);
-            return Err(ClientError::Transport(Box::new(e)));
-        }
-
-        let response = match tokio::time::timeout(RPC_TIMEOUT, rx).await {
-            Ok(received) => received?,
-            Err(_) => {
-                // Nothing will complete this oneshot; drop the slot rather than leak it.
-                self.pending_requests.remove(&id);
-                error!(
-                    "RPC {method} (id {id}) timed out after {}s",
-                    RPC_TIMEOUT.as_secs()
-                );
-                return Err(ClientError::TimeoutError {
-                    method: method.to_string(),
-                    timeout_secs: RPC_TIMEOUT.as_secs(),
-                });
-            }
-        };
+        let response = round_trip(
+            &self.pending_requests,
+            &self.writer,
+            &self.write_tx,
+            id,
+            method,
+            text,
+            RPC_TIMEOUT,
+        )
+        .await?;
 
         match serde_json::from_slice::<RpcResult<T>>(&response) {
             Ok(result) => Ok(result.result),
@@ -633,8 +752,10 @@ async fn open_socket(url: &str) -> yawc::Result<WsStream> {
         .await
 }
 
+#[allow(clippy::too_many_arguments)] // the shared state of one client, each its own
 async fn connection_supervisor(
     url: String,
+    writer: Writer,
     mut cmd_rx: mpsc::UnboundedReceiver<InternalCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
     pending_requests: Arc<DashMap<u64, ResponseSender>>,
@@ -654,20 +775,30 @@ async fn connection_supervisor(
 
         match open_socket(&url).await {
             Ok(ws_stream) => {
-                announce.connected();
-                attempts = 1;
-                debug!("Connected to {url}");
-                let result = run_single_connection(
-                    &url,
-                    ws_stream,
-                    &mut cmd_rx,
-                    &mut shutdown_rx,
-                    &pending_requests,
-                    &public_subscriptions,
-                    &private_subscriptions,
-                )
-                .await;
+                let (sink, stream) = ws_stream.split();
+                // the socket goes to the callers before anyone is told it is up
+                let result = match hand_over_socket(&writer, sink, &mut cmd_rx).await {
+                    Ok(()) => {
+                        announce.connected();
+                        attempts = 1;
+                        debug!("Connected to {url}");
+                        run_single_connection(
+                            &url,
+                            stream,
+                            &writer,
+                            &mut cmd_rx,
+                            &mut shutdown_rx,
+                            &pending_requests,
+                            &public_subscriptions,
+                            &private_subscriptions,
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e),
+                };
                 debug!("Connection to {url} ended with result: {result:?}");
+                // no caller writes on a socket that is gone: from here they queue
+                writer.lock().await.take();
                 announce.send(ExternalEvent::Disconnected);
 
                 for key in pending_requests
@@ -712,9 +843,11 @@ async fn connection_supervisor(
     debug!("Connection supervisor exited for {url}");
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_single_connection(
     url: &str,
-    mut ws: WsStream,
+    mut ws: SplitStream<WsStream>,
+    writer: &Writer,
     cmd_rx: &mut mpsc::UnboundedReceiver<InternalCommand>,
     shutdown_rx: &mut watch::Receiver<bool>,
     pending_requests: &Arc<DashMap<u64, ResponseSender>>,
@@ -730,33 +863,35 @@ async fn run_single_connection(
     loop {
         tokio::select! {
             _ = ping_interval.tick() => {
-                if let Err(e) = ws.send(Frame::ping(Vec::default())).await {
+                if let Err(e) = write_on(writer, Frame::ping(Vec::default())).await {
                     warn!("Failed to send ping for {url}: {e}");
-                    return Err(Box::new(e));
+                    return Err(e);
                 }
             }
 
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     info!("Shutdown requested for {url}");
-                    let _ = ws.close().await;
+                    close_on(writer).await;
                     return Ok(());
                 }
             }
 
             maybe_cmd = cmd_rx.recv() => {
                 match maybe_cmd {
+                    // a caller queues only while the socket is out, here after a failed write:
+                    // this write fails too and the connection ends
                     Some(InternalCommand::Send(msg)) => {
-                        ws.send(msg).await?;
+                        write_on(writer, msg).await?;
                     }
                     Some(InternalCommand::Close) => {
                         info!("Close command received for {url}");
-                        let _ = ws.close().await;
+                        close_on(writer).await;
                         return Ok(());
                     }
                     None => {
                         debug!("Command channel closed for {url}");
-                        let _ = ws.close().await;
+                        close_on(writer).await;
                         return Ok(());
                     }
                 }
@@ -779,7 +914,7 @@ async fn run_single_connection(
                         );
                     }
                     OpCode::Ping => {
-                        ws.send(Frame::pong(Vec::default())).await?;
+                        write_on(writer, Frame::pong(Vec::default())).await?;
                     }
                     OpCode::Pong => {}
                     OpCode::Close => {
@@ -916,6 +1051,244 @@ mod tests {
         assert!(
             tcp.nodelay().unwrap(),
             "TCP_NODELAY is off on the client's socket"
+        );
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    /// A socket's write half for tests: keeps what is written, or refuses every write.
+    #[derive(Default)]
+    struct Recorded {
+        frames: Vec<Vec<u8>>,
+        broken: bool,
+    }
+
+    impl Sink<Frame> for Recorded {
+        type Error = std::io::Error;
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn start_send(mut self: Pin<&mut Self>, frame: Frame) -> Result<(), Self::Error> {
+            if self.broken {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken",
+                ));
+            }
+            self.frames.push(frame.into_payload().to_vec());
+            Ok(())
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The fastest venue there can be: it answers a request while the request is being written.
+    struct AnswersAtOnce {
+        pending: Arc<DashMap<u64, ResponseSender>>,
+    }
+
+    impl Sink<Frame> for AnswersAtOnce {
+        type Error = std::io::Error;
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn start_send(self: Pin<&mut Self>, frame: Frame) -> Result<(), Self::Error> {
+            let request: serde_json::Value = serde_json::from_slice(frame.payload()).unwrap();
+            let id = request["id"].as_u64().unwrap();
+            let no_subscriptions: Arc<DashMap<String, SubscriptionRoute>> = Arc::default();
+            handle_incoming(
+                Bytes::from(format!(r#"{{"id":{id},"result":"done"}}"#)),
+                &self.pending,
+                &no_subscriptions,
+                &no_subscriptions,
+            );
+            Ok(())
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A socket that takes nothing more: a write never completes.
+    struct Full;
+
+    impl Sink<Frame> for Full {
+        type Error = std::io::Error;
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+        fn start_send(self: Pin<&mut Self>, _: Frame) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn with_a_socket_up_the_callers_task_writes_and_nothing_is_queued() {
+        let writer = Mutex::new(Some(Recorded::default()));
+        let (queue, mut queued) = mpsc::unbounded_channel();
+        write_now_or_queue(&writer, &queue, Frame::text("one"))
+            .await
+            .unwrap();
+        write_now_or_queue(&writer, &queue, Frame::text("two"))
+            .await
+            .unwrap();
+        let written = writer.lock().await.as_ref().unwrap().frames.clone();
+        assert_eq!(written, [b"one".to_vec(), b"two".to_vec()]);
+        assert!(
+            queued.try_recv().is_err(),
+            "nothing for the connection task"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_socket_the_request_waits_for_the_connection_task() {
+        let writer: Mutex<Option<Recorded>> = Mutex::new(None);
+        let (queue, mut queued) = mpsc::unbounded_channel();
+        write_now_or_queue(&writer, &queue, Frame::text("later"))
+            .await
+            .unwrap();
+        match queued.try_recv() {
+            Ok(InternalCommand::Send(frame)) => assert_eq!(frame.into_payload().to_vec(), b"later"),
+            _ => panic!("queued for the connection task"),
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_queued_without_a_socket_go_out_first_on_the_next_one() {
+        let writer: Mutex<Option<Recorded>> = Mutex::new(None);
+        let (queue, mut queued) = mpsc::unbounded_channel();
+        write_now_or_queue(&writer, &queue, Frame::text("first"))
+            .await
+            .unwrap();
+        write_now_or_queue(&writer, &queue, Frame::text("second"))
+            .await
+            .unwrap();
+        hand_over_socket(&writer, Recorded::default(), &mut queued)
+            .await
+            .unwrap();
+        write_now_or_queue(&writer, &queue, Frame::text("third"))
+            .await
+            .unwrap();
+        let written = writer.lock().await.as_ref().unwrap().frames.clone();
+        assert_eq!(
+            written,
+            [b"first".to_vec(), b"second".to_vec(), b"third".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_while_connecting_keeps_the_new_socket_from_the_callers() {
+        let writer: Mutex<Option<Recorded>> = Mutex::new(None);
+        let (queue, mut queued) = mpsc::unbounded_channel();
+        queue.send(InternalCommand::Close).unwrap();
+        let handed = hand_over_socket(&writer, Recorded::default(), &mut queued).await;
+        assert!(handed.is_err());
+        assert!(writer.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_write_that_fails_is_an_error_and_takes_the_socket_out() {
+        let broken = Recorded {
+            broken: true,
+            ..Recorded::default()
+        };
+        let writer = Mutex::new(Some(broken));
+        let (queue, mut queued) = mpsc::unbounded_channel();
+        let failed = write_now_or_queue(&writer, &queue, Frame::text("lost")).await;
+        assert!(matches!(failed, Err(ClientError::Transport(_))));
+        assert!(
+            writer.lock().await.is_none(),
+            "the connection task sees it gone"
+        );
+        assert!(queued.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_comes_during_the_write_reaches_the_caller() {
+        let pending = Arc::new(DashMap::new());
+        let writer = Mutex::new(Some(AnswersAtOnce {
+            pending: pending.clone(),
+        }));
+        let (queue, _queued) = mpsc::unbounded_channel();
+        let text = request_text(7, "public/get_time", serde_json::json!({})).unwrap();
+        let answer = round_trip(
+            &pending,
+            &writer,
+            &queue,
+            7,
+            "public/get_time",
+            text,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("the answer was dropped: the request was not registered before its write");
+        assert_eq!(&answer[..], br#"{"id":7,"result":"done"}"#);
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_leaves_nothing_registered() {
+        let pending = DashMap::new();
+        let broken = Recorded {
+            broken: true,
+            ..Recorded::default()
+        };
+        let writer = Mutex::new(Some(broken));
+        let (queue, _queued) = mpsc::unbounded_channel();
+        let failed = round_trip(
+            &pending,
+            &writer,
+            &queue,
+            8,
+            "private/replace",
+            "{}".into(),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(failed, Err(ClientError::Transport(_))));
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_write_the_socket_never_takes_ends_at_the_deadline_and_frees_the_socket() {
+        let pending = DashMap::new();
+        let writer = Mutex::new(Some(Full));
+        let (queue, _queued) = mpsc::unbounded_channel();
+        let call = round_trip(
+            &pending,
+            &writer,
+            &queue,
+            9,
+            "private/replace",
+            "{}".into(),
+            Duration::from_millis(50),
+        );
+        let failed = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("the write held the call past its deadline");
+        assert!(matches!(failed, Err(ClientError::TimeoutError { .. })));
+        assert!(pending.is_empty(), "nothing stays registered");
+        assert!(
+            writer.try_lock().is_ok(),
+            "the socket is free for the next caller"
         );
     }
 }
